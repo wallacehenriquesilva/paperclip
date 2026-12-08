@@ -59,6 +59,10 @@ import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { parseObject, asBoolean, asNumber, appendWithByteCap, MAX_EXCERPT_BYTES } from "../adapters/utils.js";
 import { costService } from "./costs.js";
 import { isQuietHoursActive, nextQuietHoursEnd } from "./quiet-hours.js";
+import {
+  clampRunSlotsToGlobalCeiling,
+  resolveGlobalMaxConcurrentRuns,
+} from "./heartbeat-concurrency.js";
 import { trackAgentFirstHeartbeat } from "@paperclipai/shared/telemetry";
 import { getTelemetryClient } from "../telemetry.js";
 import { companySkillService } from "./company-skills.js";
@@ -5917,6 +5921,15 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
     return Number(count ?? 0);
   }
 
+  // Count of runs currently executing across ALL agents/companies.
+  async function countRunningRunsGlobal() {
+    const [{ count }] = await db
+      .select({ count: sql<number>`count(*)` })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.status, "running"));
+    return Number(count ?? 0);
+  }
+
   async function claimQueuedRun(run: typeof heartbeatRuns.$inferSelect) {
     if (run.status !== "queued") return run;
     const agent = await getAgent(run.agentId);
@@ -6845,8 +6858,22 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
       }
       const policy = parseHeartbeatPolicy(agent);
       const runningCount = await countRunningRunsForAgent(agentId);
-      const availableSlots = Math.max(0, policy.maxConcurrentRuns - runningCount);
+      let availableSlots = Math.max(0, policy.maxConcurrentRuns - runningCount);
       if (availableSlots <= 0) return [];
+
+      // Global ceiling across all agents: when many agents are due on the same
+      // tick, cap how many runs start at once so a small host is not swamped.
+      // Overflow stays queued and drains on later ticks.
+      const globalMaxConcurrentRuns = resolveGlobalMaxConcurrentRuns();
+      if (globalMaxConcurrentRuns > 0) {
+        const globalRunning = await countRunningRunsGlobal();
+        availableSlots = clampRunSlotsToGlobalCeiling(
+          availableSlots,
+          globalMaxConcurrentRuns,
+          globalRunning,
+        );
+        if (availableSlots <= 0) return [];
+      }
 
       const queuedRuns = await db
         .select()
